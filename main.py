@@ -23,8 +23,10 @@ os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
 import gpustat
 import multiprocessing as mp
 import psutil
+import queue
 import requests
 import sys
+import threading
 import torch
 
 import whisper_timestamped as whisper
@@ -134,26 +136,61 @@ def mainloop(worker_id: int, gpu_id: Optional[int] = None) -> None:
 
     api_url = f"{settings.API_BACKEND_URL}/api/{settings.API_VERSION}/job"
 
+    # Fetching and preparing the next job (download, transcode) needs no GPU,
+    # so it runs in a thread while the current job is being transcribed. The
+    # queue holds one prepared job, so a worker is at most one job ahead.
+    prepared = queue.Queue(maxsize=1)
+
+    threading.Thread(
+        target=prefetch_jobs, args=(worker_id, api_url, prepared), daemon=True
+    ).start()
+
     while True:
-        sleep_time = randint(5, 60)
+        with prepared.get() as job:
+            job.run()
 
-        logger.debug(
-            f"[{worker_id}] Sleeping for {sleep_time} seconds before fetching a new job..."
-        )
 
-        sleep(sleep_time)
+def prefetch_jobs(worker_id: int, api_url: str, prepared: queue.Queue) -> None:
+    """
+    Fetch jobs and prepare them for the main loop of the worker, for ever.
+    Blocks while a prepared job is waiting.
+    """
+    while True:
+        try:
+            if os.path.exists(drainfile):
+                logger.info(
+                    f"[{worker_id}] Drain file {drainfile} present, skipping new job."
+                )
+                sleep(randint(5, 60))
+                continue
 
-        if os.path.exists(drainfile):
-            logger.info(
-                f"[{worker_id}] Drain file {drainfile} present, skipping new job."
-            )
-            continue
+            job = TranscriptionJob(logger, api_url)
+            result = job.prepare()
 
-        with TranscriptionJob(
-            logger,
-            api_url,
-        ) as job:
-            job.start()
+            if result:
+                prepared.put(job)
+                continue
+
+            job.close()
+
+            if result is None:
+                # No job, or the API did not answer. Wait a random while, so
+                # that many idle workers do not poll the API in step.
+                sleep_time = randint(5, 60)
+
+                logger.debug(
+                    f"[{worker_id}] No job, sleeping for {sleep_time} seconds before fetching a new one..."
+                )
+
+                sleep(sleep_time)
+            else:
+                # A job was fetched but failed. Fetch the next straight away,
+                # with a short pause so that a run of failing jobs is not a
+                # tight loop.
+                sleep(randint(1, 3))
+        except Exception:
+            logger.exception(f"[{worker_id}] Fetching a job failed")
+            sleep(randint(5, 60))
 
 
 def main() -> None:

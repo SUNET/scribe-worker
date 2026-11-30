@@ -110,11 +110,6 @@ class TranscriptionJob:
         self.logger = logger
         self.api_url = api_url
         self._active_jobs = active_jobs
-
-    def __enter__(self) -> "TranscriptionJob":
-        """
-        Initialize the transcription job.
-        """
         self.uuid = None
         self.user_id = None
         self.language = None
@@ -124,10 +119,15 @@ class TranscriptionJob:
         self.mp4_data = None
         self.words_data = None
         self.__temp_file = None
+        self.__prepare_seconds = 0.0
 
+    def __enter__(self) -> "TranscriptionJob":
         return self
 
     def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def close(self) -> None:
         """
         Cleanup resources when the job is done.
         """
@@ -135,14 +135,30 @@ class TranscriptionJob:
             self._active_jobs.pop(os.getpid(), None)
         self.__cleanup()
 
-    def start(self) -> bool:
+    def start(self) -> Optional[bool]:
         """
-        Start the transcription job.
+        Fetch a job and run it from start to finish. None if there is no job.
         """
+        prepared = self.prepare()
 
+        if not prepared:
+            return prepared
+
+        return self.run()
+
+    def prepare(self) -> Optional[bool]:
+        """
+        Fetch a job and get its media ready: download, transcode and downscale.
+        This needs no GPU, so a worker can do it for the next job while the
+        current one is being transcribed. Returns None if there is no job,
+        False if the job failed (its status is already reported) and True if
+        run() can go ahead.
+        """
         job = self.__get_job()
         if not job:
-            return
+            return None
+
+        t0 = time.monotonic()
 
         self.uuid = job.get("uuid")
         self.user_id = job.get("user_id")
@@ -179,7 +195,26 @@ class TranscriptionJob:
         )
 
         try:
-            return self.__process()
+            ready = self.__prepare_media()
+        except Exception:
+            self.logger.exception(f"Job {self.uuid}: crashed")
+            self.__put_status(
+                JobStatusEnum.FAILED,
+                error="Internal error",
+                transcribed_seconds=None,
+            )
+            return False
+
+        self.__prepare_seconds = time.monotonic() - t0
+
+        return ready
+
+    def run(self) -> bool:
+        """
+        Transcribe a prepared job and upload the result.
+        """
+        try:
+            return self.__transcribe_and_upload()
         except Exception:
             self.logger.exception(f"Job {self.uuid}: crashed")
             self.__put_status(
@@ -197,12 +232,11 @@ class TranscriptionJob:
         self.logger.debug(f"Job {self.uuid}: {label} took {elapsed:.2f}s")
         return result
 
-    def __process(self) -> bool:
+    def __prepare_media(self) -> bool:
         """
-        Run the job pipeline: download, transcode, transcribe, upload.
+        The part of the pipeline that needs no GPU: download, transcode and
+        downscale. Reports the failure itself and returns False.
         """
-        t0 = time.monotonic()
-
         if not self.__timed("download", self.__get_file):
             self.logger.error(f"Job {self.uuid}: file download failed")
             self.__put_status(
@@ -243,6 +277,14 @@ class TranscriptionJob:
         # Close the temp file (auto-deleted) before transcription.
         self.__close_temp_file()
 
+        return True
+
+    def __transcribe_and_upload(self) -> bool:
+        """
+        Transcribe the prepared audio and upload the results.
+        """
+        t0 = time.monotonic()
+
         transcribed_seconds = self.__timed("transcribe", self.__transcribe)
 
         if not transcribed_seconds:
@@ -266,7 +308,7 @@ class TranscriptionJob:
         self.__put_status(
             JobStatusEnum.COMPLETED, error=None, transcribed_seconds=transcribed_seconds
         )
-        elapsed = time.monotonic() - t0
+        elapsed = time.monotonic() - t0 + self.__prepare_seconds
         self.logger.info(
             f"Job {self.uuid}: completed, {transcribed_seconds:.0f}s transcribed in {elapsed:.1f}s"
         )
