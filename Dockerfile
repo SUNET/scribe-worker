@@ -1,25 +1,58 @@
-FROM python:3.12-slim-bookworm
+# syntax=docker/dockerfile:1
 
-# Runtime and build dependencies:
-#   ffmpeg      audio/video processing
+# ---------------------------------------------------------------------------
+# Build stage: resolve and install the Python dependencies into /app/.venv.
+# Build tools, git and the uv download cache stay in this stage; only the
+# finished virtualenv is copied into the runtime image.
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim-bookworm AS builder
+
 #   git         nemo-toolkit is installed from a pinned git commit
-#   gcc         Triton compiles NeMo's attention layer at the first diarization
-#   libsndfile1 audio I/O for NeMo
-#   curl, ca-certificates  downloads (uv, Hugging Face)
-# The Python headers (Python.h, needed together with gcc) are already part of
-# the official python image. On a plain Debian/Ubuntu base add python3.12-dev.
+#   gcc         some dependencies build native extensions
+#   curl, ca-certificates  downloads
 RUN apt-get update && \
 	apt-get install -y --no-install-recommends \
 		ca-certificates \
 		curl \
-		ffmpeg \
 		gcc \
-		git \
-		libsndfile1 && \
+		git && \
 	rm -rf /var/lib/apt/lists/*
 
-# Install uv
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /bin/
+
+ENV UV_COMPILE_BYTECODE=1 \
+	UV_LINK_MODE=copy \
+	UV_NO_DEV=1 \
+	UV_PROJECT_ENVIRONMENT=/app/.venv
+
+WORKDIR /app
+
+# Copy dependency files first for better caching. torch brings its own CUDA
+# libraries. The cache mount keeps uv's wheel cache out of the image layer.
+COPY pyproject.toml uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+	uv sync --frozen --no-install-project
+
+# ---------------------------------------------------------------------------
+# Runtime stage
+# ---------------------------------------------------------------------------
+FROM python:3.12-slim-bookworm
+
+# Runtime dependencies:
+#   ffmpeg      audio/video processing
+#   gcc         Triton compiles NeMo's attention layer at the first diarization
+#   libsndfile1 audio I/O for NeMo
+#   ca-certificates  TLS to the backend and Hugging Face
+# The Python headers (Python.h, needed together with gcc) are already part of
+# the official python image. On a plain Debian/Ubuntu base add python3.12-dev.
+# git and curl are only needed to build, so they are not installed here.
+RUN apt-get update && \
+	apt-get install -y --no-install-recommends \
+		ca-certificates \
+		ffmpeg \
+		gcc \
+		libsndfile1 && \
+	rm -rf /var/lib/apt/lists/*
 
 # Unprivileged user. /data holds everything that should survive a restart:
 # the Hugging Face and torch.hub (Silero VAD) model caches and the Triton
@@ -31,20 +64,15 @@ RUN useradd --create-home --uid 1000 worker && \
 USER worker
 WORKDIR /app
 
-ENV UV_COMPILE_BYTECODE=1 \
-	UV_LINK_MODE=copy \
-	UV_NO_DEV=1 \
-	PATH="/app/.venv/bin:$PATH" \
+ENV PATH="/app/.venv/bin:$PATH" \
 	PYTHONUNBUFFERED=1 \
 	HF_HOME=/data/huggingface \
 	TORCH_HOME=/data/torch \
 	TRITON_CACHE_DIR=/data/triton
 
-# Copy dependency files first for better caching
-COPY --chown=worker:worker pyproject.toml uv.lock ./
-
-# Install dependencies (torch brings its own CUDA libraries)
-RUN uv sync --frozen --no-install-project
+# The venv has the same path as in the build stage, so its scripts and
+# interpreter symlink keep working (same base image, same Python).
+COPY --from=builder --chown=worker:worker /app/.venv /app/.venv
 
 # Copy application files
 COPY --chown=worker:worker main.py .
