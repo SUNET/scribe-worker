@@ -55,4 +55,4 @@ VOLUME /data
 # Download the models once with:
 #   docker run --rm --env-file .env -v scribe-data:/data scribe-worker python main.py --download
 # The venv is on PATH, so nothing is re-synced when the container starts.
-CMD ["python", "main.py", "--foreground", "--no-healthcheck"]
+CMD ["python", "main.py", "--foreground"]
