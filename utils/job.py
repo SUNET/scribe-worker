@@ -364,7 +364,8 @@ class TranscriptionJob:
             if "status" in job and job["status"] != JobStatusEnum.IN_PROGRESS:
                 return {}
 
-        except Exception:
+        except Exception as e:
+            self.logger.error(f"Polling {self.api_url}/next failed: {e}")
             return {}
 
         return job
