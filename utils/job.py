@@ -365,7 +365,13 @@ class TranscriptionJob:
                 return {}
 
         except Exception as e:
-            self.logger.error(f"Polling {self.api_url}/next failed: {e}")
+            # Include the start of the response body, if any, to tell a proxy
+            # error page from an API error.
+            body = ""
+            resp = getattr(e, "response", None)
+            if resp is not None:
+                body = f" - {resp.text[:200]!r}"
+            self.logger.error(f"Polling {self.api_url}/next failed: {e}{body}")
             return {}
 
         return job

@@ -41,6 +41,8 @@ FROM python:3.12-slim-bookworm
 # Runtime dependencies:
 #   ffmpeg      audio/video processing
 #   gcc         Triton compiles NeMo's attention layer at the first diarization
+#   libc6-dev   C headers and crt*.o that gcc needs (a recommendation of gcc,
+#               so --no-install-recommends leaves it out)
 #   libsndfile1 audio I/O for NeMo
 #   ca-certificates  TLS to the backend and Hugging Face
 # The Python headers (Python.h, needed together with gcc) are already part of
@@ -51,6 +53,7 @@ RUN apt-get update && \
 		ca-certificates \
 		ffmpeg \
 		gcc \
+		libc6-dev \
 		libsndfile1 && \
 	rm -rf /var/lib/apt/lists/*
 
