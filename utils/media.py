@@ -29,6 +29,29 @@ def _run_cmd_pipe(command: list[str]) -> bytes:
     return result.stdout
 
 
+def _run_cmd_tempfile(command: list[str]) -> bytes:
+    """
+    Run an ffmpeg command, writing output to a temp MP4 file (needed for
+    +faststart, which requires seekable output), and return its bytes.
+    The output path is appended to the command.
+    Raises an exception with stderr details on failure.
+    """
+    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as tmp:
+        result = subprocess.run(
+            [*command, "-y", tmp.name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"Command failed (exit {result.returncode}): "
+                f"{result.stderr.decode(errors='replace')}"
+            )
+
+        return tmp.read()
+
+
 def has_video_stream(input_path: str) -> bool:
     """
     Check if the input file contains a video stream using ffprobe.
@@ -103,13 +126,10 @@ def downscale_video(input_path: str) -> bytes:
         "-ac",
         "1",
         "-movflags",
-        "frag_keyframe+empty_moov+default_base_moof",
-        "-f",
-        "mp4",
-        "pipe:1",
+        "+faststart",
     ]
 
-    return _run_cmd_pipe(command)
+    return _run_cmd_tempfile(command)
 
 
 def downsample_audio(input_path: str) -> bytes:
@@ -118,42 +138,27 @@ def downsample_audio(input_path: str) -> bytes:
     Uses a temp file since faststart requires a seekable output.
     Returns the MP4 data as bytes.
     """
-    with tempfile.NamedTemporaryFile(suffix=".mp4", delete=True) as tmp:
-        command = [
-            settings.FFMPEG_PATH,
-            "-nostdin",
-            "-threads",
-            "0",
-            "-i",
-            input_path,
-            "-vn",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "48k",
-            "-ar",
-            "44100",
-            "-ac",
-            "1",
-            "-movflags",
-            "+faststart",
-            "-y",
-            tmp.name,
-        ]
+    command = [
+        settings.FFMPEG_PATH,
+        "-nostdin",
+        "-threads",
+        "0",
+        "-i",
+        input_path,
+        "-vn",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "48k",
+        "-ar",
+        "44100",
+        "-ac",
+        "1",
+        "-movflags",
+        "+faststart",
+    ]
 
-        result = subprocess.run(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"Command failed (exit {result.returncode}): "
-                f"{result.stderr.decode(errors='replace')}"
-            )
-
-        return tmp.read()
+    return _run_cmd_tempfile(command)
 
 
 def transcode_to_wav(input_path: str) -> bytes:
