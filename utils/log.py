@@ -20,6 +20,34 @@ import logging
 from utils.args import parse_arguments
 
 
+# Who is logging: the worker, and the job it is on. Every line carries it, so
+# the lines of one job can be pulled out with a grep, whichever process and
+# thread wrote them. One job at a time runs in a process, so a global will do.
+_context: dict = {"worker": None, "job": None}
+
+
+def set_context(**kwargs) -> None:
+    """
+    Set worker and/or job (None clears it) for the lines logged from now on.
+    """
+    _context.update(kwargs)
+
+
+def get_context() -> dict:
+    return dict(_context)
+
+
+class _ContextFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        parts = [
+            _context["worker"],
+            (_context["job"] or "")[:8] or None,
+        ]
+        parts = [p for p in parts if p]
+        record.ctx = f" [{' '.join(parts)}]" if parts else ""
+        return True
+
+
 def get_logger():
     """
     Get a logger instance for the application. If the logger already has
@@ -31,7 +59,7 @@ def get_logger():
 
     if not logger.hasHandlers():
         formatter = logging.Formatter(
-            "[%(asctime)s] %(levelname)s in %(module)s: %(message)s"
+            "[%(asctime)s] %(levelname)s in %(module)s:%(ctx)s %(message)s"
         )
 
         if logfile:
@@ -40,6 +68,7 @@ def get_logger():
             handler = logging.StreamHandler()
 
         handler.setFormatter(formatter)
+        handler.addFilter(_ContextFilter())
         logger.addHandler(handler)
         logger.propagate = False
 

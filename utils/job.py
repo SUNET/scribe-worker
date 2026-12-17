@@ -36,7 +36,7 @@ from utils.media import (
 )
 
 from utils.engine import TranscriptionEngine
-from utils.log import get_logger
+from utils.log import get_logger, set_context
 
 log = get_logger()
 settings = settings.get_settings()
@@ -82,6 +82,9 @@ class TranscriptionJob:
         self.words_data = None
         self.__temp_file = None
         self.__timings = {}
+        self.input_bytes = 0
+        self.media_kind = "audio"
+        self.engine_info = {}
 
         return self
 
@@ -92,6 +95,7 @@ class TranscriptionJob:
         if self._active_jobs is not None:
             self._active_jobs.pop(os.getpid(), None)
         self.__cleanup()
+        set_context(job=None)
 
     def start(self) -> bool:
         """
@@ -103,6 +107,7 @@ class TranscriptionJob:
             return
 
         self.uuid = job.get("uuid")
+        set_context(job=self.uuid)
         self.user_id = job.get("user_id")
         self.language = job.get("language")
         self.model_type = job.get("model_type")
@@ -176,6 +181,7 @@ class TranscriptionJob:
         # background from here on and is joined just before upload. The temp
         # file stays open until it is done.
         has_video = self.__has_video_stream()
+        self.media_kind = "video" if has_video else "audio"
         media_pool = ThreadPoolExecutor(max_workers=1)
         media_future = media_pool.submit(self.__make_mp4, has_video)
 
@@ -236,6 +242,18 @@ class TranscriptionJob:
         # they do not add up to the total. The transcribe share is the part of
         # the job the GPU is busy; the rest is where it waits.
         stages = ", ".join(f"{k}={v:.1f}s" for k, v in self.__timings.items())
+        info = self.engine_info
+        if info:
+            model = (
+                "from memory"
+                if info.get("cache") == "hit"
+                else f"loaded in {info.get('load_s', 0):.1f}s"
+            )
+            evicted = info.get("evicted")
+            stages += f"; model {model}" + (
+                f", dropped {', '.join(evicted)}" if evicted else ""
+            )
+        stages += f"; input {self.input_bytes / 1e6:.1f} MB {self.media_kind}"
         gpu_share = self.__timings.get("transcribe", 0) / elapsed if elapsed else 0
         self.logger.info(
             f"Job {self.uuid}: stages {stages}; transcribe {gpu_share:.0%} of total"
@@ -269,6 +287,7 @@ class TranscriptionJob:
         if transcribed_seconds is None:
             return None
 
+        self.engine_info = result.get("engine") or {}
         self.srt_data = result.get("srt_data")
         self.json_data = result.get("json_data")
         self.words_data = result.get("words_data")
@@ -362,9 +381,12 @@ class TranscriptionJob:
             response.raise_for_status()
 
             self.__temp_file = tempfile.NamedTemporaryFile(delete=True)
+            size = 0
             for chunk in response.iter_content(chunk_size=1024 * 1024):
                 self.__temp_file.write(chunk)
+                size += len(chunk)
             self.__temp_file.flush()
+            self.input_bytes = size
 
         except Exception as e:
             self.logger.error(f"Error downloading file: {e}")

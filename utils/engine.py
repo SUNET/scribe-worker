@@ -25,16 +25,31 @@ ends. It ends, and is started again by the next job, after
 ENGINE_RECYCLE_JOBS jobs and after any failure.
 """
 
+import gc
 import multiprocessing as mp
+import time
+import torch
 
 from collections import OrderedDict
 from typing import Optional
 
-from utils.log import get_logger
+from utils.log import get_context, get_logger, set_context
 from utils.settings import get_settings
 
 settings = get_settings()
 log = get_logger()
+
+
+def _vram() -> str:
+    """
+    GPU memory in use, for the lines that load or drop a model.
+    """
+    if not torch.cuda.is_available():
+        return "no GPU"
+
+    free, total = torch.cuda.mem_get_info()
+
+    return f"VRAM {(total - free) / 2**30:.1f}/{total / 2**30:.1f} GB used"
 
 
 def preload_models() -> list[str]:
@@ -51,47 +66,52 @@ def preload_models() -> list[str]:
     return names
 
 
-def _evict_for(models: OrderedDict, cache_size: int) -> None:
+def _evict_for(models: OrderedDict, cache_size: int) -> list:
     """
     Drop the least recently used models until there is room for one more.
     Done before the new model is loaded, so that VRAM never holds more than
     cache_size models.
     """
-    import gc
-
-    import torch
-
-    dropped = False
+    dropped = []
 
     while models and len(models) >= max(cache_size, 1):
         name, _ = models.popitem(last=False)
-        log.info(f"Dropping model '{name}' from memory")
-        dropped = True
+        dropped.append(name)
 
     if dropped:
         gc.collect()
         torch.cuda.empty_cache()
+        log.info(f"Dropped model {', '.join(dropped)}; {_vram()}")
+
+    return dropped
 
 
-def _get_model(models: OrderedDict, name: str, cache_size: int) -> object:
+def _get_model(models: OrderedDict, name: str, cache_size: int) -> tuple:
+    """
+    Returns (model, info). info says whether it was in memory, and otherwise
+    what it cost, for the job's summary line.
+    """
     from utils.whisper import load_whisper_model
 
     if name in models:
         models.move_to_end(name)
-        log.info(f"Using model '{name}' from memory")
-        return models[name]
+        return models[name], {"cache": "hit"}
 
-    _evict_for(models, cache_size)
+    evicted = _evict_for(models, cache_size)
 
+    t0 = time.monotonic()
     model = load_whisper_model(name, log)
+    load_s = time.monotonic() - t0
 
     if cache_size > 0:
         models[name] = model
 
-    return model
+    log.info(f"Loaded model '{name}' in {load_s:.1f}s; {_vram()}")
+
+    return model, {"cache": "miss", "load_s": load_s, "evicted": evicted}
 
 
-def _run_job(request: dict, model: object, diarizer: object) -> dict:
+def _run_job(request: dict, model: object, diarizer: object, info: dict) -> dict:
     from utils.whisper import WhisperAudioTranscriber
 
     output_format = request["output_format"]
@@ -123,7 +143,7 @@ def _run_job(request: dict, model: object, diarizer: object) -> dict:
     transcribed_seconds = transcriber.transcribe()
 
     if transcribed_seconds is None:
-        return {"transcribed_seconds": None}
+        return {"transcribed_seconds": None, "engine": info}
 
     drz = None
 
@@ -142,20 +162,19 @@ def _run_job(request: dict, model: object, diarizer: object) -> dict:
         # are collected regardless of the requested output format.
         "words_data": transcriber.words(),
         "json_data": drz if drz else None,
+        "engine": info,
     }
 
 
-def _engine_main(conn, cache_size: int, preload: list) -> None:
+def _engine_main(conn, cache_size: int, preload: list, worker: str) -> None:
     """
     The child's loop: take a job from the pipe, send back its result. Any
     failure is reported and ends the process, which resets the GPU state too.
     """
-    import gc
-
-    import torch
-
     from utils.diarization import Diarizer
     from utils.whisper import get_torch_device
+
+    set_context(worker=f"{worker}-engine" if worker else "engine")
 
     models: OrderedDict = OrderedDict()
     device, _ = get_torch_device()
@@ -169,6 +188,10 @@ def _engine_main(conn, cache_size: int, preload: list) -> None:
         except Exception:
             log.exception(f"Could not preload model '{name}'")
 
+    log.info(
+        f"Engine ready, models in memory: {', '.join(models) or 'none'}; {_vram()}"
+    )
+
     while True:
         try:
             request = conn.recv()
@@ -179,9 +202,11 @@ def _engine_main(conn, cache_size: int, preload: list) -> None:
         if request is None:
             return
 
+        set_context(job=request.get("job"))
+
         try:
-            model = _get_model(models, request["model"], cache_size)
-            result = _run_job(request, model, diarizer)
+            model, info = _get_model(models, request["model"], cache_size)
+            result = _run_job(request, model, diarizer, info)
         except BaseException as e:
             log.exception("Transcription engine failed")
             try:
@@ -190,6 +215,7 @@ def _engine_main(conn, cache_size: int, preload: list) -> None:
                 return
 
         del request, model
+        set_context(job=None)
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -223,9 +249,20 @@ class TranscriptionEngine:
         parent_conn, child_conn = ctx.Pipe()
 
         self.__process = ctx.Process(
-            target=_engine_main, args=(child_conn, self.__cache_size, self.__preload)
+            target=_engine_main,
+            args=(
+                child_conn,
+                self.__cache_size,
+                self.__preload,
+                get_context()["worker"],
+            ),
         )
         self.__process.start()
+        log.info(
+            f"Engine started (pid {self.__process.pid}), keeping "
+            f"{self.__cache_size} model(s), replaced every "
+            f"{self.__recycle_after} job(s)"
+        )
 
         # Only the child may hold this end, so that its death shows up here
         # as EOF.
@@ -243,11 +280,11 @@ class TranscriptionEngine:
         if self.__cache_size > 0 and self.__process is None:
             self.__start()
 
-    def __restart(self) -> None:
-        self.__stop()
+    def __restart(self, reason: str) -> None:
+        self.__stop(reason)
         self.start()
 
-    def __stop(self) -> None:
+    def __stop(self, reason: str = "") -> None:
         process, conn = self.__process, self.__conn
         self.__process = self.__conn = None
 
@@ -261,6 +298,7 @@ class TranscriptionEngine:
         if process is None:
             return
 
+        t0 = time.monotonic()
         process.join(30)
 
         if process.is_alive():
@@ -271,8 +309,13 @@ class TranscriptionEngine:
             process.kill()
             process.join()
 
+        if reason:
+            log.info(
+                f"Engine stopped ({reason}), took {time.monotonic() - t0:.1f}s"
+            )
+
     def close(self) -> None:
-        self.__stop()
+        self.__stop("closing")
 
     def run(
         self,
@@ -288,7 +331,7 @@ class TranscriptionEngine:
         """
 
         if self.__process is None or not self.__process.is_alive():
-            self.__stop()
+            self.__stop("not running")
             self.__start()
 
         request = {
@@ -297,6 +340,7 @@ class TranscriptionEngine:
             "language": language,
             "speakers": speakers,
             "output_format": output_format,
+            "job": get_context()["job"],
         }
 
         try:
@@ -309,17 +353,17 @@ class TranscriptionEngine:
             status, payload = self.__conn.recv()
         except (EOFError, OSError) as e:
             log.error(f"Transcription engine died: {e}")
-            self.__restart()
+            self.__restart("it died")
             return None
 
         if status != "ok":
             log.error(f"Transcription engine failed: {payload}")
-            self.__restart()
+            self.__restart("it failed")
             return None
 
         self.__jobs += 1
 
         if self.__jobs >= self.__recycle_after:
-            self.__restart()
+            self.__restart(f"after {self.__jobs} job(s)")
 
         return payload

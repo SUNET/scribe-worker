@@ -36,7 +36,7 @@ from time import sleep
 from typing import Optional
 from utils import nemotron, pyannote
 from utils.args import parse_arguments
-from utils.log import get_fileno, get_logger
+from utils.log import get_fileno, get_logger, set_context
 from utils.settings import get_settings
 
 
@@ -126,6 +126,8 @@ def mainloop(worker_id: int, gpu_id: Optional[int] = None) -> None:
     """
     Main function to fetch jobs and process them.
     """
+
+    set_context(worker=f"w{worker_id}")
 
     if gpu_id is not None:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
