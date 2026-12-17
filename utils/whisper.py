@@ -110,6 +110,8 @@ class WhisperAudioTranscriber:
         language: Optional[str] = "sv",
         speakers: Optional[int] = 0,
         audio_data: Optional[bytes] = None,
+        model: Optional[object] = None,
+        diarizer: Optional[Diarizer] = None,
     ) -> None:
         self.__audio_path = audio_path
         self.__audio_data = audio_data
@@ -123,8 +125,9 @@ class WhisperAudioTranscriber:
         )
         self.__logger = logger
         self.__speakers = speakers
-        self.__diarizer = Diarizer(self.__device, logger)
-        self.__model = load_whisper_model(model_name, logger)
+        self.__diarizer = diarizer or Diarizer(self.__device, logger)
+        # A model passed in is loaded and kept by the caller.
+        self.__model = model or load_whisper_model(model_name, logger)
         self.__decoded_audio = None
         self.__words = []
         self.__transcribed_seconds = 0

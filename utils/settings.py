@@ -58,6 +58,23 @@ class Settings(BaseSettings):
     NEMOTRON_MAX_SPEAKERS: int = 8
     PYANNOTE_MODEL: str = "pyannote/speaker-diarization-community-1"
 
+    # How many whisper models each worker keeps loaded between jobs. A job for
+    # a model that is not loaded drops the least recently used one first. Each
+    # large model takes a few GB of VRAM, per worker (WORKERS), plus the
+    # diarization model. 0 keeps none: every job then loads its model afresh.
+    WHISPER_MODEL_CACHE: int = 2
+
+    # Languages, as keys of WHISPER_MODELS_HF, whose models each worker loads
+    # when it starts (and again after its engine is replaced), so the first
+    # job does not wait for them. At most WHISPER_MODEL_CACHE models are
+    # loaded. Note that "Swedish (verbatim)" is a different model from
+    # "Swedish".
+    WHISPER_PRELOAD: list[str] = ["Swedish", "English"]
+
+    # The process that holds the loaded models is replaced after this many
+    # jobs, to give back memory that long runs leak or fragment.
+    ENGINE_RECYCLE_JOBS: int = 50
+
     # Ask whisper-timestamped for a per-word confidence score. Word level
     # timestamps are produced either way; this only controls the score, which
     # costs an extra pass over the decoded tokens. Turn off to trade the

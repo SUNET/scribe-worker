@@ -57,6 +57,7 @@ logger = get_logger()
 ) = parse_arguments()
 
 if not zap and not download and not drain:
+    from utils.engine import TranscriptionEngine, preload_models
     from utils.job import TranscriptionJob
 
 
@@ -134,6 +135,23 @@ def mainloop(worker_id: int, gpu_id: Optional[int] = None) -> None:
 
     api_url = f"{settings.API_BACKEND_URL}/api/{settings.API_VERSION}/job"
 
+    # One engine per worker: it keeps the recently used models loaded.
+    engine = TranscriptionEngine(
+        settings.WHISPER_MODEL_CACHE,
+        settings.ENGINE_RECYCLE_JOBS,
+        preload_models(),
+    )
+
+    # Loads the models while the worker waits to fetch its first job.
+    engine.start()
+
+    try:
+        _job_loop(worker_id, api_url, engine)
+    finally:
+        engine.close()
+
+
+def _job_loop(worker_id: int, api_url: str, engine) -> None:
     while True:
         sleep_time = randint(5, 60)
 
@@ -152,6 +170,7 @@ def mainloop(worker_id: int, gpu_id: Optional[int] = None) -> None:
         with TranscriptionJob(
             logger,
             api_url,
+            engine=engine,
         ) as job:
             job.start()
 

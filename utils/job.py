@@ -17,7 +17,6 @@
 
 import io
 import logging
-import multiprocessing as mp
 import os
 import requests
 import tempfile
@@ -36,7 +35,7 @@ from utils.media import (
     transcode_to_wav,
 )
 
-from utils.whisper import WhisperAudioTranscriber
+from utils.engine import TranscriptionEngine
 from utils.log import get_logger
 
 log = get_logger()
@@ -56,71 +55,18 @@ class JobStatusEnum(str, Enum):
     FAILED = "failed"
 
 
-def _transcribe_worker(
-    wav_data, model, language, speakers, output_format, result_dict
-):
-    """
-    Run transcription in a child process so all memory (RAM + VRAM)
-    is reclaimed by the OS when the process exits.
-    """
-
-    transcriber = WhisperAudioTranscriber(
-        audio_data=wav_data,
-        model_name=model,
-        language=language,
-        speakers=speakers,
-    )
-
-    # A transcript needs diarization. Subtitles use it for speaker dashes, but
-    # can do without, so a failure there must not fail the job, and a job
-    # with a single speaker has nobody to tell apart.
-    diarize_required = output_format == "txt"
-    diarize_optional = (
-        not diarize_required
-        and settings.SUBTITLE_SPEAKER_DASHES
-        and int(speakers or 0) != 1
-    )
-
-    # Diarization does not depend on the transcription, so it runs beside it.
-    if diarize_required or diarize_optional:
-        transcriber.start_diarization()
-
-    transcribed_seconds = transcriber.transcribe()
-
-    if transcribed_seconds is None:
-        result_dict["transcribed_seconds"] = None
-        return
-
-    result_dict["transcribed_seconds"] = transcribed_seconds
-
-    drz = None
-
-    if diarize_required:
-        drz = transcriber.diarization()
-    elif diarize_optional:
-        try:
-            transcriber.diarization()
-        except Exception:
-            log.exception("Diarization for subtitles failed, no speaker dashes")
-
-    result_dict["srt_data"] = transcriber.subtitles()
-
-    # Word timings apply to subtitles and transcriptions alike, so they are
-    # collected regardless of the requested output format.
-    result_dict["words_data"] = transcriber.words()
-    result_dict["json_data"] = drz if drz else None
-
-
 class TranscriptionJob:
     def __init__(
         self,
         logger: logging.Logger,
         api_url: str,
         active_jobs: Optional[dict] = None,
+        engine: Optional[TranscriptionEngine] = None,
     ):
         self.logger = logger
         self.api_url = api_url
         self._active_jobs = active_jobs
+        self._engine = engine
 
     def __enter__(self) -> "TranscriptionJob":
         """
@@ -299,39 +245,33 @@ class TranscriptionJob:
 
     def __transcribe(self) -> bool:
         """
-        Transcribe the audio file in a subprocess to avoid memory leaks.
+        Transcribe the audio in the engine, a child process, so all memory
+        (RAM + VRAM) is reclaimed by the OS when it is replaced.
         """
-        result_dict = mp.Manager().dict()
+        # Without a shared engine the job gets a fresh child of its own.
+        engine = self._engine or TranscriptionEngine(cache_size=0, recycle_after=1)
 
-        p = mp.Process(
-            target=_transcribe_worker,
-            args=(
-                self.wav_data,
-                self.model,
-                self.language,
-                self.speakers,
-                self.output_format,
-                result_dict,
-            ),
+        result = engine.run(
+            self.wav_data,
+            self.model,
+            self.language,
+            self.speakers,
+            self.output_format,
         )
-        p.start()
-        p.join()
 
         self.wav_data = None
 
-        if p.exitcode != 0:
-            self.logger.error(
-                f"Job {self.uuid}: transcription subprocess exited with code {p.exitcode}"
-            )
+        if result is None:
+            self.logger.error(f"Job {self.uuid}: transcription engine failed")
             return None
 
-        transcribed_seconds = result_dict.get("transcribed_seconds")
+        transcribed_seconds = result.get("transcribed_seconds")
         if transcribed_seconds is None:
             return None
 
-        self.srt_data = result_dict.get("srt_data")
-        self.json_data = result_dict.get("json_data")
-        self.words_data = result_dict.get("words_data")
+        self.srt_data = result.get("srt_data")
+        self.json_data = result.get("json_data")
+        self.words_data = result.get("words_data")
 
         return transcribed_seconds
 
