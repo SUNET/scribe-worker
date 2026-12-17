@@ -212,47 +212,49 @@ class TranscriptionJob:
             )
             return False
 
-        if not self.__timed("transcode", self.__transcode_file):
-            self.logger.error(f"Job {self.uuid}: transcoding failed")
-            self.__put_status(
-                JobStatusEnum.FAILED,
-                error="Transcoding failed",
-                transcribed_seconds=None,
-            )
-            return False
+        # The MP4 for playback (CPU-bound ffmpeg) is independent of the WAV
+        # (also ffmpeg) and of transcription (GPU), so it runs in the
+        # background from here on and is joined just before upload. The temp
+        # file stays open until it is done.
+        has_video = self.__has_video_stream()
+        media_pool = ThreadPoolExecutor(max_workers=1)
+        media_future = media_pool.submit(self.__make_mp4, has_video)
 
-        if self.__has_video_stream():
-            if not self.__timed("downscale", self.__downscale_video):
-                self.logger.error(f"Job {self.uuid}: downscaling failed")
+        try:
+            if not self.__timed("transcode", self.__transcode_file):
+                self.logger.error(f"Job {self.uuid}: transcoding failed")
                 self.__put_status(
                     JobStatusEnum.FAILED,
-                    error="Downscaling failed",
-                    transcribed_seconds=None,
-                )
-                return False
-        else:
-            if not self.__timed("downsample", self.__downsample_audio):
-                self.logger.error(f"Job {self.uuid}: audio downsampling failed")
-                self.__put_status(
-                    JobStatusEnum.FAILED,
-                    error="Audio downsampling failed",
+                    error="Transcoding failed",
                     transcribed_seconds=None,
                 )
                 return False
 
-        # Close the temp file (auto-deleted) before transcription.
+            transcribed_seconds = self.__timed("transcribe", self.__transcribe)
+
+            if not transcribed_seconds:
+                self.logger.error(f"Job {self.uuid}: transcription failed")
+                self.__put_status(
+                    JobStatusEnum.FAILED,
+                    error="Transcription failed",
+                    transcribed_seconds=None,
+                )
+                return False
+
+            if not media_future.result():
+                what = "Downscaling" if has_video else "Audio downsampling"
+                self.logger.error(f"Job {self.uuid}: {what.lower()} failed")
+                self.__put_status(
+                    JobStatusEnum.FAILED,
+                    error=f"{what} failed",
+                    transcribed_seconds=None,
+                )
+                return False
+        finally:
+            # Never leave ffmpeg reading the temp file on an early return.
+            media_pool.shutdown(wait=True)
+
         self.__close_temp_file()
-
-        transcribed_seconds = self.__timed("transcribe", self.__transcribe)
-
-        if not transcribed_seconds:
-            self.logger.error(f"Job {self.uuid}: transcription failed")
-            self.__put_status(
-                JobStatusEnum.FAILED,
-                error="Transcription failed",
-                transcribed_seconds=None,
-            )
-            return False
 
         if not self.__timed("upload", self.__put_result):
             self.logger.error(f"Job {self.uuid}: upload failed")
@@ -310,6 +312,14 @@ class TranscriptionJob:
         self.words_data = result_dict.get("words_data")
 
         return transcribed_seconds
+
+    def __make_mp4(self, has_video: bool) -> bool:
+        """
+        Build the MP4 for playback: downscaled video, or downsampled audio.
+        """
+        if has_video:
+            return self.__timed("downscale", self.__downscale_video)
+        return self.__timed("downsample", self.__downsample_audio)
 
     def __downscale_video(self) -> bool:
         try:
