@@ -135,6 +135,7 @@ class TranscriptionJob:
         self.mp4_data = None
         self.words_data = None
         self.__temp_file = None
+        self.__timings = {}
 
         return self
 
@@ -205,6 +206,7 @@ class TranscriptionJob:
         t0 = time.monotonic()
         result = func(*args, **kwargs)
         elapsed = time.monotonic() - t0
+        self.__timings[label] = elapsed
         self.logger.debug(f"Job {self.uuid}: {label} took {elapsed:.2f}s")
         return result
 
@@ -282,6 +284,15 @@ class TranscriptionJob:
         elapsed = time.monotonic() - t0
         self.logger.info(
             f"Job {self.uuid}: completed, {transcribed_seconds:.0f}s transcribed in {elapsed:.1f}s"
+        )
+
+        # Stages overlap (the MP4 runs beside the WAV and transcription), so
+        # they do not add up to the total. The transcribe share is the part of
+        # the job the GPU is busy; the rest is where it waits.
+        stages = ", ".join(f"{k}={v:.1f}s" for k, v in self.__timings.items())
+        gpu_share = self.__timings.get("transcribe", 0) / elapsed if elapsed else 0
+        self.logger.info(
+            f"Job {self.uuid}: stages {stages}; transcribe {gpu_share:.0%} of total"
         )
 
         return True
