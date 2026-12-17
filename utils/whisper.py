@@ -17,6 +17,7 @@
 
 import io
 import logging
+from concurrent.futures import Future, ThreadPoolExecutor
 import numpy as np
 import os
 
@@ -133,6 +134,9 @@ class WhisperAudioTranscriber:
         self.__chunks = None
         # Diarized pieces, with their words, once diarization() has run.
         self.__aligned = None
+        # Raw diarization, running in the background once started.
+        self.__diarization_pool = None
+        self.__diarization_future: Optional[Future] = None
 
     def __decode_wav_bytes(self, wav_bytes: bytes) -> tuple:
         """
@@ -425,9 +429,10 @@ class WhisperAudioTranscriber:
 
         return build_payload(self.__words)
 
-    def diarization(self) -> dict:
+    def __diarize_audio(self) -> tuple:
         """
-        Perform speaker diarization on the transcribed audio.
+        Run the diarization engines on the whole audio. Needs no transcription,
+        so it can run beside it. Returns (diarization, audio, sample_rate).
         """
 
         speakers = int(self.__speakers)
@@ -436,17 +441,59 @@ class WhisperAudioTranscriber:
 
         started = time.monotonic()
 
-        if self.__chunks is None:
-            raise Exception(
-                "Transcription result is not available. Please transcribe first."
-            )
-
         if self.__audio_data:
             audio, sample_rate = self.__get_decoded_audio()
         else:
             audio, sample_rate = self.__audio_path, DIARIZATION_SAMPLE_RATE
 
         diarization = self.__diarizer.diarize(audio, sample_rate, speakers)
+
+        self.__logger.info(
+            f"Speaker diarization took {time.monotonic() - started:.2f}s"
+        )
+
+        return diarization, audio, sample_rate
+
+    def start_diarization(self) -> None:
+        """
+        Start diarizing in the background, so it overlaps with transcription
+        (diarization() then waits for it). Call before transcribe().
+        """
+
+        if self.__diarization_future is not None:
+            return
+
+        # Decode here, on this thread, so the cached array is never built by
+        # both threads at once.
+        if self.__audio_data:
+            self.__get_decoded_audio()
+
+        self.__diarization_pool = ThreadPoolExecutor(max_workers=1)
+        self.__diarization_future = self.__diarization_pool.submit(
+            self.__diarize_audio
+        )
+
+    def diarization(self) -> dict:
+        """
+        Perform speaker diarization on the transcribed audio.
+        """
+
+        if self.__chunks is None:
+            raise Exception(
+                "Transcription result is not available. Please transcribe first."
+            )
+
+        started = time.monotonic()
+
+        if self.__diarization_future is not None:
+            # Raises what the background run raised.
+            try:
+                diarization, audio, sample_rate = self.__diarization_future.result()
+            finally:
+                self.__diarization_future = None
+                self.__diarization_pool.shutdown(wait=False)
+        else:
+            diarization, audio, sample_rate = self.__diarize_audio()
 
         aligned_segments = align_speakers(
             self.__chunks,
@@ -456,7 +503,8 @@ class WhisperAudioTranscriber:
         )
 
         self.__logger.info(
-            f"Diarization completed, took {time.monotonic() - started:.2f}s"
+            f"Diarization completed, {time.monotonic() - started:.2f}s "
+            "after transcription"
         )
 
         self.__aligned = aligned_segments

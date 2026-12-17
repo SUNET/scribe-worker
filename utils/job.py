@@ -71,6 +71,20 @@ def _transcribe_worker(
         speakers=speakers,
     )
 
+    # A transcript needs diarization. Subtitles use it for speaker dashes, but
+    # can do without, so a failure there must not fail the job, and a job
+    # with a single speaker has nobody to tell apart.
+    diarize_required = output_format == "txt"
+    diarize_optional = (
+        not diarize_required
+        and settings.SUBTITLE_SPEAKER_DASHES
+        and int(speakers or 0) != 1
+    )
+
+    # Diarization does not depend on the transcription, so it runs beside it.
+    if diarize_required or diarize_optional:
+        transcriber.start_diarization()
+
     transcribed_seconds = transcriber.transcribe()
 
     if transcribed_seconds is None:
@@ -79,14 +93,11 @@ def _transcribe_worker(
 
     result_dict["transcribed_seconds"] = transcribed_seconds
 
-    # A transcript needs diarization. Subtitles use it for speaker dashes, but
-    # can do without, so a failure there must not fail the job, and a job
-    # with a single speaker has nobody to tell apart.
     drz = None
 
-    if output_format == "txt":
+    if diarize_required:
         drz = transcriber.diarization()
-    elif settings.SUBTITLE_SPEAKER_DASHES and int(speakers or 0) != 1:
+    elif diarize_optional:
         try:
             transcriber.diarization()
         except Exception:
